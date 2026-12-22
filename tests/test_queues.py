@@ -960,6 +960,18 @@ class TestPersistentQueueMemberManagement:
 
         assert QueueService._persistent_member_input(event, "1001") == expected
 
+    def test_persistent_member_input_accepts_ami_location(self) -> None:
+        event = {
+            "Location": "Local/1001@from-queue/n",
+            "Name": "Guardia 11",
+            "StateInterface": "hint:1001@ext-local",
+            "Membership": "static",
+            "Penalty": "3",
+        }
+
+        assert QueueService._member_extension(event) == "1001"
+        assert QueueService._persistent_member_input(event, "1001") == "1001,3"
+
     @pytest.mark.parametrize(
         ("interface", "expected_input"),
         [

@@ -466,7 +466,7 @@ class QueueService:
 
     @staticmethod
     def _persistent_member_input(event: dict[str, str], extension: str) -> str:
-        interface = event.get("Interface") or event.get("Name", "")
+        interface = event.get("Interface") or event.get("Location") or event.get("Name", "")
         match = re.match(r"^(Agent|PJSIP|SIP|IAX2|ZAP|DAHDI|Local)/", interface, re.IGNORECASE)
         if match is None:
             raise RuntimeError(
@@ -623,6 +623,7 @@ class QueueService:
     def _member_extension(event: dict[str, str]) -> str:
         candidates = (
             event.get("Interface", ""),
+            event.get("Location", ""),
             event.get("Name", ""),
             event.get("StateInterface", ""),
         )
