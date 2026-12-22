@@ -46,7 +46,12 @@ def settings(text):
     for key in FIELDS:
         match = re.search(rf"^[ \t]*{key}[ \t]*:[ \t]*(.*?)[ \t]*$", text, re.M)
         if match:
-            values[key] = match[1]
+            value = match[1]
+            if key not in {"transport", "media_address"}:
+                value = {"true": "yes", "false": "no", "1": "yes", "0": "no"}.get(
+                    value.lower(), value.lower()
+                )
+            values[key] = value
     return values
 
 

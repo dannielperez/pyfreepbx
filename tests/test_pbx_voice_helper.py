@@ -30,3 +30,10 @@ def test_media_readback_preserves_blank_value():
         "transport": "",
         "media_address": "10.253.250.11",
     }
+
+
+def test_field_verified_cli_boolean_spellings():
+    assert helper["settings"](" bind_rtp_to_media_address : true\n direct_media : false\n") == {
+        "bind_rtp_to_media_address": "yes",
+        "direct_media": "no",
+    }
