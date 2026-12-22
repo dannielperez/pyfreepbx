@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Root-owned, allowlisted FreePBX endpoint media repair for UniqueOS.
+
+Install with a root-owned /etc/uniqueos/pbx-voice-repair.json policy. The
+caller selects only an extension and an expected phone/registrar/transport.
+"""
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+POLICY = Path("/etc/uniqueos/pbx-voice-repair.json")
+CONFIG = Path("/etc/asterisk/pjsip.endpoint_custom_post.conf")
+LOCK = Path("/run/lock/uniqueos-pbx-voice-repair.lock")
+FIELDS = (
+    "transport",
+    "media_address",
+    "bind_rtp_to_media_address",
+    "direct_media",
+    "rtp_symmetric",
+    "rewrite_contact",
+    "force_rport",
+)
+
+
+def command(*args):
+    return subprocess.run(args, capture_output=True, text=True, check=True, timeout=8).stdout
+
+
+def cli(action):
+    return command("/usr/sbin/asterisk", "-rx", action)
+
+
+def settings(text):
+    values = {}
+    for key in FIELDS:
+        match = re.search(rf"^[ \t]*{key}[ \t]*:[ \t]*(.*?)[ \t]*$", text, re.M)
+        if match:
+            values[key] = match[1]
+    return values
+
+
+def endpoint(extension):
+    text = cli(f"pjsip show endpoint {extension}")
+    if not re.search(rf"^\s*Endpoint:\s+{re.escape(extension)}(?:\s|/)", text, re.M):
+        raise ValueError("Endpoint unavailable")
+    values = settings(text)
+    if set(values) != set(FIELDS):
+        raise ValueError("Endpoint media settings could not be read")
+    return values
+
+
+def patch_config(text, extension, desired):
+    """Edit only a unique additive section for this extension."""
+    header = re.compile(r"^[ \t]*\[([^\]\n]+)\][ \t]*(\([^\n]*\))?[ \t]*(?:;[^\n]*)?$", re.M)
+    matches = list(header.finditer(text))
+    target = [m for m in matches if m[1] == extension]
+    if len(target) > 1 or (target and target[0][2] != "(+)"):
+        raise ValueError("Endpoint override is ambiguous")
+    if not target:
+        return (
+            text.rstrip("\n")
+            + f"\n\n[{extension}](+)\n"
+            + "".join(f"{key}={value}\n" for key, value in desired.items())
+        )
+    match = target[0]
+    end = next((m.start() for m in matches if m.start() > match.start()), len(text))
+    body = text[match.end() : end]
+    for key, value in desired.items():
+        pattern = re.compile(rf"^([ \t]*{key}[ \t]*=[ \t]*)[^\n;]*(;[^\n]*)?$", re.M)
+        found = list(pattern.finditer(body))
+        if len(found) > 1:
+            raise ValueError("Duplicate endpoint override option")
+        if found:
+            body = pattern.sub(
+                lambda m, value=value: m[1] + value + ((" " + m[2]) if m[2] else ""), body
+            )
+        else:
+            body = body.rstrip("\n") + f"\n{key}={value}\n"
+    return text[: match.end()] + body + text[end:]
+
+
+def atomic_write(path, text):
+    metadata = path.stat()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as temp:
+        tmp = Path(temp.name)
+        try:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.fchmod(temp.fileno(), stat.S_IMODE(metadata.st_mode))
+            os.fchown(temp.fileno(), metadata.st_uid, metadata.st_gid)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def private_ip(value):
+    address = ipaddress.IPv4Address(value)
+    if not any(
+        address in ipaddress.IPv4Network(n)
+        for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    ):
+        raise ValueError("Approved address must be private")
+    return str(address)
+
+
+def policy_for(payload):
+    if POLICY.is_symlink() or POLICY.stat().st_uid != 0 or POLICY.stat().st_mode & 0o022:
+        raise ValueError("Root-owned policy is required")
+    extension = payload["extension"]
+    if not re.fullmatch(r"[0-9]{1,20}", extension):
+        raise ValueError("Invalid extension")
+    approved = json.loads(POLICY.read_text())["extensions"][extension]
+    for key in ("phone_ip", "registrar", "transport", "port"):
+        if payload[key] != approved[key]:
+            raise ValueError("Requested endpoint differs from host policy")
+    private_ip(approved["phone_ip"])
+    private_ip(approved["registrar"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", approved["transport"]):
+        raise ValueError("Invalid approved transport")
+    return approved
+
+
+def verify_route(approved):
+    route = json.loads(
+        command(
+            "/usr/sbin/ip",
+            "-j",
+            "route",
+            "get",
+            approved["phone_ip"],
+            "from",
+            approved["registrar"],
+        )
+    )
+    if len(route) != 1 or route[0].get("dev") != approved["route_device"]:
+        raise ValueError("Phone route does not use approved VPN interface")
+    transport = cli(f"pjsip show transport {approved['transport']}")
+    expected_bind = approved["registrar"] + ":" + str(approved["port"])
+    if not re.search(rf"\b{re.escape(expected_bind)}\b", transport):
+        raise ValueError("Approved SIP transport bind could not be verified")
+
+
+def verify_idle(extension):
+    channels = cli("core show channels concise")
+    prefixes = (f"PJSIP/{extension}-", f"SIP/{extension}-", f"Local/{extension}@")
+    if any(line.startswith(prefixes) for line in channels.splitlines()):
+        raise ValueError("Extension has an active call")
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def run(payload):
+    extension = payload["extension"]
+    approved = policy_for(payload)
+    verify_route(approved)
+    desired = dict(
+        zip(
+            FIELDS,
+            (
+                approved["transport"],
+                approved["registrar"],
+                "yes",
+                "no",
+                "yes",
+                "yes",
+                "yes",
+            ),
+            strict=True,
+        )
+    )
+    before = endpoint(extension)
+    if CONFIG.is_symlink() or not CONFIG.is_file():
+        raise ValueError("Regular endpoint override file is required")
+    prior = CONFIG.read_text()
+    updated = patch_config(prior, extension, desired)
+    snapshot = digest(prior + json.dumps(before, sort_keys=True))
+    if payload["operation"] == "plan":
+        return {
+            "ok": True,
+            "current": before,
+            "desired": desired,
+            "snapshot": snapshot,
+            "changed": before != desired or prior != updated,
+        }
+    if payload["operation"] != "apply" or payload.get("snapshot") != snapshot:
+        raise ValueError("Endpoint configuration changed since preview")
+    if before == desired and prior == updated:
+        return {"ok": True, "changed": False, "verified": before}
+    verify_idle(extension)
+    # The host policy names each queue/interface. Require the station to have
+    # been placed in maintenance, with these members paused, before reload.
+    for queue, interface in approved["queue_interfaces"].items():
+        if not re.fullmatch(r"[0-9]{1,20}", queue) or not re.fullmatch(
+            rf"(?:PJSIP/{extension}|Local/{extension}@[A-Za-z0-9_-]+/n)", interface
+        ):
+            raise ValueError("Invalid queue maintenance policy")
+        lines = [
+            line
+            for line in cli(f"queue show {queue}").splitlines()
+            if re.search(rf"(?<![\w/]){re.escape(interface)}(?![\w/])", line)
+        ]
+        if len(lines) != 1 or "(paused" not in lines[0].lower():
+            raise ValueError("Pause the approved queue member before PBX reload")
+    verify_idle(extension)
+    backup = CONFIG.with_name(CONFIG.name + ".uniqueos-" + digest(prior)[:16])
+    if not backup.exists():
+        shutil.copy2(CONFIG, backup)
+    try:
+        atomic_write(CONFIG, updated)
+        cli("pjsip reload")
+        after = endpoint(extension)
+        if after != desired:
+            raise ValueError("Live endpoint media verification failed")
+    except Exception:
+        atomic_write(CONFIG, prior)
+        cli("pjsip reload")
+        if endpoint(extension) != before:
+            raise RuntimeError("Rollback readback failed") from None
+        raise
+    return {"ok": True, "changed": True, "verified": after}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--payload-b64", required=True)
+    args = parser.parse_args()
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(args.payload_b64))
+        if payload.get("schema") != 1:
+            raise ValueError("Unsupported request schema")
+        with LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = run(payload)
+        print(json.dumps(result))
+    except Exception as exc:
+        # Output no CLI contents or credentials to SSM.
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc)
+                    if isinstance(exc, ValueError)
+                    else "Host voice operation failed; review local service logs",
+                }
+            )
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
