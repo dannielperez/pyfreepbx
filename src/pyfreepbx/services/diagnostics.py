@@ -293,6 +293,18 @@ class DiagnosticsService:
                     )
                     if key in event
                 }
+                for key in (
+                    "BindRtpToMediaAddress",
+                    "DirectMedia",
+                    "RtpSymmetric",
+                    "RewriteContact",
+                    "ForceRport",
+                ):
+                    if key in media:
+                        value = media[key].strip().lower()
+                        media[key] = {"true": "yes", "false": "no", "1": "yes", "0": "no"}.get(
+                            value, value
+                        )
             if event.get("Event") == "ContactStatusDetail":
                 uri = event.get("URI", "")
                 if uri.startswith("sip:"):
