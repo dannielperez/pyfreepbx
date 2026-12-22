@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address as parse_ip_address
 from typing import TYPE_CHECKING, Any
 
 from pyfreepbx.exceptions import AMIPermissionError
@@ -273,14 +274,37 @@ class DiagnosticsService:
         state = "unknown"
         ip_address = ""
         user_agent = ""
+        media = {}
+        contact_ips = set()
         for event in events:
             if event.get("Event") == "EndpointDetail":
                 device_state = event.get("DeviceState", "")
                 state = _map_device_state(device_state)
+                media = {
+                    key: event[key]
+                    for key in (
+                        "Transport",
+                        "MediaAddress",
+                        "BindRtpToMediaAddress",
+                        "DirectMedia",
+                        "RtpSymmetric",
+                        "RewriteContact",
+                        "ForceRport",
+                    )
+                    if key in event
+                }
             if event.get("Event") == "ContactStatusDetail":
                 uri = event.get("URI", "")
                 if uri.startswith("sip:"):
-                    ip_address = uri.replace("sip:", "").split(":")[0]
+                    host = uri[4:].rsplit("@", 1)[-1].split(";", 1)[0]
+                    host = (
+                        host.split("]", 1)[0][1:] if host.startswith("[") else host.split(":", 1)[0]
+                    )
+                    try:
+                        ip_address = str(parse_ip_address(host))
+                        contact_ips.add(ip_address)
+                    except ValueError:
+                        ip_address = ""
                 user_agent = event.get("UserAgent", "")
 
         return {
@@ -289,7 +313,16 @@ class DiagnosticsService:
             "ip_address": ip_address,
             "user_agent": user_agent,
             "events": events,
+            "media": media,
+            "contact_ips": sorted(contact_ips),
         }
+
+    def endpoint_has_active_calls(self, extension: str) -> bool:
+        """Use a complete live channel snapshot, raising if unavailable."""
+        if self._ami is None or not self._ensure_ami_session():
+            raise RuntimeError("AMI channel snapshot unavailable")
+        prefixes = (f"PJSIP/{extension}-", f"SIP/{extension}-", f"Local/{extension}@")
+        return any(channel.channel.startswith(prefixes) for channel in self._ami.active_channels())
 
     def wait_for_registration(
         self,

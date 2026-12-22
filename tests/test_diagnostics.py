@@ -362,3 +362,32 @@ def test_endpoint_details_does_not_hide_denied_reporting():
     ami.device_state_list.side_effect = AMIPermissionError("Reporting denied")
     with pytest.raises(AMIPermissionError, match="Reporting denied"):
         DiagnosticsService(ami=ami).endpoint_details("1001")
+
+
+def test_endpoint_media_and_contact_identity():
+    ami = MagicMock()
+    ami.pjsip_endpoint.return_value = [
+        {
+            "Event": "EndpointDetail",
+            "DeviceState": "Not in use",
+            "Transport": "vpn-udp",
+            "MediaAddress": "10.253.250.11",
+            "BindRtpToMediaAddress": "yes",
+            "DirectMedia": "no",
+            "RtpSymmetric": "yes",
+        },
+        {"Event": "ContactStatusDetail", "URI": "sip:106@10.200.80.106:5062"},
+    ]
+    details = DiagnosticsService(ami=ami).endpoint_details("106")
+    assert details["contact_ips"] == ["10.200.80.106"]
+    assert details["media"]["BindRtpToMediaAddress"] == "yes"
+    assert details["media"]["Transport"] == "vpn-udp"
+
+
+def test_endpoint_activity_matches_exact_extension():
+    ami = MagicMock()
+    ami.active_channels.return_value = [MagicMock(channel="PJSIP/1060-0001")]
+    svc = DiagnosticsService(ami=ami)
+    assert not svc.endpoint_has_active_calls("106")
+    ami.active_channels.return_value.append(MagicMock(channel="Local/106@from-queue-0002;1"))
+    assert svc.endpoint_has_active_calls("106")
