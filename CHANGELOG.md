@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `AMIClient` refuses any action, header name or header value that contains CR,
+  LF or NUL, before writing to the socket. Such a value could start a second AMI
+  action with the session's PBX authority.
+
 ### Added
 - `CdrDbReader.fetch_cdr(..., ended_after=...)` and
   `DiagnosticsService.cdr(..., ended_after=...)` keep only calls that ended at
