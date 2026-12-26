@@ -900,9 +900,16 @@ class AMIClient(BaseClient):
         if self._sock is None:
             raise AMIError("Not connected to AMI. Call connect() first.")
 
-        lines = [f"Action: {action}"]
-        for key, value in params.items():
-            lines.append(f"{key}: {value}")
+        headers = {"Action": action, **params}
+        lines = [f"{key}: {value}" for key, value in headers.items()]
+        # AMI is line-framed: a CR/LF inside any name or value would end this
+        # action and start another one with this session's PBX authority. The
+        # value is left out of the error because it may be a secret.
+        for key, line in zip(headers, lines, strict=True):
+            if any(char in line for char in "\r\n\x00"):
+                raise AMIError(
+                    f"AMI header {key!r} contains a line break or NUL; nothing was sent"
+                )
         message = _CRLF.join(lines) + _END
 
         log.debug(">>> %s (%d params)", action, len(params))
